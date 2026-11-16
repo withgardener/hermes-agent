@@ -21,9 +21,11 @@ from agent.session_activity import format_iteration_progress
 from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND, FAILED_TURN_NOTICE, PARTIAL_FAILED_TURN_NOTICE
 from contextlib import nullcontext, suppress
 from contextvars import copy_context
+from gateway.bot_peer_notices import automatic_notices_allowed
 from gateway.config import Platform
-from gateway.platforms.base import BasePlatformAdapter, ProcessingOutcome
+from gateway.platforms.base import BasePlatformAdapter, ProcessingOutcome, describe_proxy_error, safe_proxy_url_for_log
 from gateway.platforms.event import MessageEvent
+from gateway.platforms.helpers import typing_metadata_for_turn
 from gateway.response_filters import (
     display_kind_for_event, display_metadata_for_event, is_machinery_display_kind, persisted_user_metadata_for_event,
     reply_expected_metadata,
@@ -33,6 +35,7 @@ from gateway.session import (
     SessionSource, _session_key_namespace, build_channel_continuity_note,
     build_session_context,
 )
+from gateway.session_context import scoped_turn_actor
 from gateway.session_transcript import TranscriptReadError
 from gateway.turn_context import TurnContext
 from gateway.turn_lease import DEFAULT_LEASE_WAIT, TurnLeaseTimeoutError
@@ -183,47 +186,20 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         return None
 
     async def _hmwa_stop_typing_for_turn(self, event, source):
-        """Stop the typing indicator (never raises). Slack AI status is scoped to a thread/
-        workspace, so preserve the routing metadata used by the response delivery path."""
+        """Stop the typing indicator (never raises), with the delivery path's thread/workspace routing
+        metadata (Slack AI status is thread-scoped), on this turn's own message, not the chat's latest."""
+        from gateway.platforms.helpers import typing_metadata_for_turn
         with suppress(Exception):
             _typing_adapter = self._delivery_adapter_for(source)
             _kind = type(_typing_adapter)
             if _typing_adapter and callable(getattr(_kind, "_stop_typing_with_metadata", None)):
-                await _typing_adapter._stop_typing_with_metadata(source.chat_id, self._event_thread_metadata(event, source))
+                await _typing_adapter._stop_typing_with_metadata(source.chat_id, typing_metadata_for_turn(_typing_adapter,
+                    source.chat_id, self._reply_anchor_for_event(event), self._event_thread_metadata(event, source)))
             elif _typing_adapter and callable(getattr(_kind, "stop_typing", None)):
                 await _typing_adapter.stop_typing(source.chat_id)
 
-
-
     async def _handle_message_with_agent(self, event, source, _quick_key: str, run_generation: int):
         """Inner handler that runs under the _running_agents sentinel guard."""
-        # HERMES_FEISHU_CARD_PATCH_BEGIN
-        # HERMES_FEISHU_CARD_STRATEGY gateway_run_013_plus
-        try:
-            from hermes_feishu_card.hook_runtime import emit_from_hermes_locals as _hfc_emit
-            if str(getattr(getattr(source, "platform", None), "value", getattr(source, "platform", None))).lower() == "feishu":
-                from hermes_feishu_card.hook_runtime import queued_followup_source as _hfc_turn_source
-                source = _hfc_turn_source(source, event)
-            from hermes_feishu_card.hook_runtime import handle_hfc_command_from_hermes_locals as _hfc_handle_command
-            _hfc_started_message_id = None
-            try:
-                _hfc_started_message_id = getattr(event, "message_id", None) or self._reply_anchor_for_event(event)
-            except Exception:
-                _hfc_started_message_id = getattr(event, "message_id", None)
-            _hfc_anchor_source = locals().get("source")
-            _hfc_anchor_platform = str(getattr(getattr(_hfc_anchor_source, "platform", None), "value", getattr(_hfc_anchor_source, "platform", None))).lower()
-            if _hfc_started_message_id and _hfc_anchor_source is not None and _hfc_anchor_platform == "feishu":
-                _hfc_anchor_source.message_id = _hfc_started_message_id
-            if _hfc_handle_command({**locals(), "message_id": _hfc_started_message_id}):
-                return None
-            _hfc_emit({**locals(), "message_id": _hfc_started_message_id})
-        except Exception as _hfc_exc:
-            try:
-                import sys as _hfc_sys
-                print("[hermes-feishu-card] hook failed: " + _hfc_exc.__class__.__name__ + ": " + str(_hfc_exc), file=_hfc_sys.stderr)
-            except Exception:
-                pass
-        # HERMES_FEISHU_CARD_PATCH_END
         _msg_start_time = time.time()
         _platform_name = source.platform.value if hasattr(source.platform, "value") else str(source.platform)
         logger.info(
@@ -309,17 +285,6 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             await self._hmwa_stop_typing_for_turn(event, source)
 
             if not self._is_session_run_current(_quick_key, run_generation):
-                # HERMES_FEISHU_CARD_STALE_INTERRUPTED_PATCH_BEGIN
-                try:
-                    from hermes_feishu_card.hook_runtime import emit_stale_interrupted_turn_async as _hfc_emit_interrupted
-                    await _hfc_emit_interrupted(locals())
-                except Exception as _hfc_exc:
-                    try:
-                        import sys as _hfc_sys
-                        print("[hermes-feishu-card] hook failed: " + _hfc_exc.__class__.__name__ + ": " + str(_hfc_exc), file=_hfc_sys.stderr)
-                    except Exception:
-                        pass
-                # HERMES_FEISHU_CARD_STALE_INTERRUPTED_PATCH_END
                 self._hmwa_discard_stale_result(source, _quick_key, run_generation)
                 return None
 
@@ -339,7 +304,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             agent_failed_early, hidden_reasoning_incomplete, is_context_overflow_failure = (
                 self._hmwa_classify_turn_failure(agent_result, history, session_entry)
             )
-            if agent_failed_early and not is_context_overflow_failure:
+            if agent_failed_early and not is_context_overflow_failure and automatic_notices_allowed(source):
                 response = self._hmwa_add_failed_turn_notice(response, self._hmwa_failed_turn_notice(agent_result))
             response, session_entry = await self._hmwa_compression_exhaustion_reset(
                 agent_result, response, session_entry, session_key, source,
@@ -354,16 +319,6 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             await self._record_room_silence_decision(
                 session_key, agent_result, _intentional_silence,
                 display_kind=prepared.persist_user_display_kind, reply_expected=event.reply_expected)
-            # HERMES_FEISHU_CARD_TURN_TIMING_PATCH_BEGIN
-            try:
-                agent_result = {**agent_result, "_hfc_turn_seconds": _turn_seconds}
-            except Exception as _hfc_exc:
-                try:
-                    import sys as _hfc_sys
-                    print("[hermes-feishu-card] hook failed: " + _hfc_exc.__class__.__name__ + ": " + str(_hfc_exc), file=_hfc_sys.stderr)
-                except Exception:
-                    pass
-            # HERMES_FEISHU_CARD_TURN_TIMING_PATCH_END
             return await self._deliver_turn_response_then_limit_offer(
                 event, source, session_entry, session_key, run_generation,
                 agent_result, agent_messages, response, _footer_line, _intentional_silence,
@@ -454,7 +409,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         context_length = resolved.context_length
         ctx_source = {
             "config": "config",
-            "default": "default — set model.context_length in config to override",
+            "default": "fallback, not a detected limit — set model.context_length in config to override",
         }.get(resolved.context_source, "detected")
         ctx_display = (
             f"{context_length / 1_000_000:.1f}M" if context_length >= 1_000_000
@@ -772,7 +727,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         _adapter = self._delivery_adapter_for(source)
         if _adapter and not scheduled_heartbeat:
             with suppress(Exception):
-                await _adapter.send_typing(source.chat_id, metadata=_thread_metadata)
+                await _adapter.send_typing(source.chat_id, metadata=typing_metadata_for_turn(
+                    _adapter, source.chat_id, event_message_id, _thread_metadata))
 
         full_response = ""
         _start = time.time()
@@ -809,7 +765,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 async with session.post(f"{proxy_url}/v1/chat/completions", json=body, headers=headers) as resp:
                     if resp.status != 200:
                         error_text = await resp.text()
-                        logger.warning("Proxy error (%d) from %s: %s", resp.status, proxy_url, error_text[:500])
+                        logger.warning("Proxy error (%d) from %s: %s", resp.status, safe_proxy_url_for_log(proxy_url), error_text[:500])
                         return self._proxy_error_result(t("gateway.proxy.http_error", status=resp.status, error=error_text[:300]))
 
                     buffer = ""
@@ -837,16 +793,16 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                         # presenting the truncation as a complete answer.
                         logger.warning(
                             "Proxy SSE stream from %s ended without [DONE] — response may be truncated "
-                            "(%d chars received)", proxy_url, len(full_response),
+                            "(%d chars received)", safe_proxy_url_for_log(proxy_url), len(full_response),
                         )
                         if not full_response:
                             return self._proxy_error_result(t("gateway.proxy.closed_early"))
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            logger.error("Proxy connection error to %s: %s", proxy_url, e)
+            logger.error("Proxy connection error to %s: %s", safe_proxy_url_for_log(proxy_url), describe_proxy_error(e, proxy_url) or e)
             if not full_response:
-                return self._proxy_error_result(t("gateway.proxy.connection_error", error=e))
+                return self._proxy_error_result(t("gateway.proxy.connection_error", error=describe_proxy_error(e, proxy_url) or e))
             # Partial response — return what we got
         finally:
             if _stream_consumer:
@@ -862,7 +818,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             return _stale_result("result")
         logger.info(
             "proxy response: url=%s session=%s time=%.1fs response=%d chars",
-            proxy_url, (session_id or "")[:20], _elapsed, len(full_response),
+            safe_proxy_url_for_log(proxy_url), (session_id or "")[:20], _elapsed, len(full_response),
         )
         return {
             "final_response": full_response or t("gateway.proxy.no_response"),
@@ -955,9 +911,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                         if kind in {"heartbeat", "waiting", "long_running", "status"}
                         else t("gateway.progress.status_fallback_short"))
 
-        # Webhooks can't edit messages, so tool progress / log mode are off there.
-        is_webhook = source.platform == Platform.WEBHOOK
-        tool_progress_enabled = progress_mode not in {"off", "log"} and not is_webhook
+        # Webhooks can't edit messages; a bot peer gets the final reply only (#137027): no progress lanes.
+        is_webhook, bot_peer = source.platform == Platform.WEBHOOK, not automatic_notices_allowed(source)
+        tool_progress_enabled = progress_mode not in {"off", "log"} and not is_webhook and not bot_peer
         # Live status for text-rendering typing indicators (Slack); independent of tool_progress.
         _live_status_mode = resolve_display_setting(user_config, platform_key, "live_status", "full")
         _live_status_adapter = (
@@ -970,11 +926,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         interim_assistant_messages_mode = _display_surface_mode(
             "interim_assistant_messages", default=True, require_platform_override_for={Platform.MATTERMOST},
         )
-        interim_assistant_messages_enabled = not is_webhook and interim_assistant_messages_mode != "off"
+        interim_assistant_messages_enabled = not is_webhook and not bot_peer and interim_assistant_messages_mode != "off"
         _thinking_enabled = _display_surface_mode(
             "thinking_progress", default=False, require_platform_override_for={Platform.MATTERMOST},
-        ) != "off"
-        # Slack-native task cards need the progress queue even with text tool_progress off.
+        ) != "off" and not bot_peer
         # Slack-native task cards (#29483): when the Slack adapter's opt-in is set, tool progress renders as
         # native plan/task cards via chat.startStream — the progress queue is needed even though Slack keeps
         # ordinary text tool_progress off by default (requiring both flags would silently leave the native
@@ -987,7 +942,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         if (
             source.platform == Platform.SLACK
             and hasattr(adapter, "native_task_cards_enabled")
-            and not (_tool_progress_explicit and progress_mode == "off")
+            and not (_tool_progress_explicit and progress_mode == "off") and not bot_peer
         ):
             try:
                 _native_slack_task_cards = bool(adapter.native_task_cards_enabled())
@@ -1447,7 +1402,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
     async def _run_agent_inactivity_warning(self, worker, source, _status_thread_metadata) -> None:
         """Staged one-shot warning before the inactivity timeout escalates."""
         from gateway.run import _interim_metadata
-        _warn_adapter = self._delivery_adapter_for(source)
+        _warn_adapter = self._delivery_adapter_for(source) if automatic_notices_allowed(source) else None
         if not _warn_adapter:
             return
         try:
@@ -1665,56 +1620,6 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         )
         # Same silence predicate as the normal path, else this branch leaks the literal marker.
         _silent = False
-        # HERMES_FEISHU_CARD_QUEUED_COMPLETE_PATCH_BEGIN
-        try:
-            from hermes_feishu_card.hook_runtime import build_event as _hfc_build_event
-            from hermes_feishu_card.hook_runtime import emit_from_hermes_locals_async as _hfc_emit_async
-            from hermes_feishu_card.hook_runtime import should_suppress_native_response as _hfc_should_suppress
-            from hermes_feishu_card.hook_runtime import native_media_only_response as _hfc_media_only
-            if first_response and not _already_streamed:
-                _hfc_turn_ctx = locals().get("turn_ctx")
-                _hfc_source = locals().get("source") or getattr(_hfc_turn_ctx, "source", None)
-                _hfc_message_id = locals().get("event_message_id") or getattr(_hfc_turn_ctx, "event_message_id", None)
-                _hfc_delivery_result = locals().get("_delivery_result")
-                if not isinstance(_hfc_delivery_result, dict):
-                    _hfc_delivery_result = result if isinstance(result, dict) else {}
-                _hfc_completed_locals = {
-                    **locals(),
-                    "source": _hfc_source,
-                    "message_id": _hfc_message_id,
-                    "answer": first_response,
-                    "agent_result": _hfc_delivery_result,
-                    "duration": result.get("duration", 0.0) if isinstance(result, dict) else 0.0,
-                    "model": result.get("model", "") if isinstance(result, dict) else "",
-                    "tokens": {
-                        "input_tokens": result.get("input_tokens", 0) if isinstance(result, dict) else 0,
-                        "output_tokens": result.get("output_tokens", 0) if isinstance(result, dict) else 0,
-                    },
-                    "context": {
-                        "used_tokens": result.get("last_prompt_tokens", 0) if isinstance(result, dict) else 0,
-                        "max_tokens": result.get("context_length", 0) if isinstance(result, dict) else 0,
-                    },
-                }
-                _hfc_completed_event = _hfc_build_event("message.completed", _hfc_completed_locals, preview=True)
-                _hfc_attachments = []
-                _hfc_native_delivery = "allowed"
-                if _hfc_completed_event is not None:
-                    _hfc_completed_data = _hfc_completed_event.get("data", {})
-                    _hfc_attachments = _hfc_completed_data.get("attachments", [])
-                    _hfc_native_delivery = _hfc_completed_data.get("native_delivery", "required" if _hfc_attachments else "allowed")
-                _hfc_card_delivered = await _hfc_emit_async(_hfc_completed_locals, event_name="message.completed")
-                _hfc_platform = getattr(getattr(_hfc_source, "platform", None), "value", getattr(_hfc_source, "platform", None))
-                if str(_hfc_platform).lower() == "feishu" and _hfc_card_delivered and _hfc_native_delivery == "required":
-                    first_response = _hfc_media_only(first_response)
-                if _hfc_should_suppress(_hfc_platform, _hfc_card_delivered, _hfc_attachments, _hfc_native_delivery):
-                    _already_streamed = True
-        except Exception as _hfc_exc:
-            try:
-                import sys as _hfc_sys
-                print("[hermes-feishu-card] hook failed: " + _hfc_exc.__class__.__name__ + ": " + str(_hfc_exc), file=_hfc_sys.stderr)
-            except Exception:
-                pass
-        # HERMES_FEISHU_CARD_QUEUED_COMPLETE_PATCH_END
         if self._is_intentional_silence(_delivery_result, first_response):
             _silent = self._silence_allowed_for_source(
                 turn_ctx.source, turn_ctx.persist_user_display_kind, turn_ctx.reply_expected, _delivery_result)
@@ -1860,8 +1765,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             # of the turn they are recursively following.
             next_channel_prompt = turn_ctx.channel_prompt
 
-        # Clear the prior turn's streaming-TTS completion marker so the recursive turn isn't suppressed.
-        # See #60671.
+        # Clear the prior turn's streaming-TTS completion marker so the recursive turn isn't suppressed (#60671).
         _clear_adapter = self._delivery_adapter_for(source)
         _completed_turns = getattr(_clear_adapter, "_streaming_tts_completed_turns", None)
         _prior_key = getattr(_clear_adapter, "_streaming_tts_turn_key", None)
@@ -1873,10 +1777,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         # Restart the typing indicator; the outer typing task may be stale.
         if _clear_adapter:
             with suppress(Exception):
-                await _clear_adapter.send_typing(source.chat_id, metadata=_status_thread_metadata)
+                await _clear_adapter.send_typing(source.chat_id, metadata=typing_metadata_for_turn(
+                    _clear_adapter, source.chat_id, next_message_id, _status_thread_metadata))
 
-        # Re-baseline the cached agent's message_count before recursing, else the coherence guard
-        # rebuilds on OUR OWN flushed rows (the outer handler re-baselines only after the chain).
         # Re-baseline the cached agent's message_count snapshot before recursing into the in-band queued
         # (/queue) follow-up turn. The first turn has completed and flushed its own user + assistant rows to
         # the SessionDB, so the cross-process coherence guard (#45966) — which this recursive _run_agent
@@ -1886,10 +1789,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         # whole _run_agent chain unwinds — too late for the in-band follow-up. Use the same (session_key,
         # session_id) the recursive call runs under so the snapshot matches exactly what the follow-up's
         # guard will consult. Fail-safe in helper.
-        # Acknowledge the follow-up the way an idle-session message is: this in-band drain is the only
-        # place a queued/interrupting message ever runs, so base.py's hook site is never entered for it.
-        # Resolve the adapter from the follow-up's OWN source — a multiplexed gateway can route it to a
-        # different profile's adapter, and only that instance holds the per-message reaction state.
+        # Acknowledge the follow-up like an idle-session message (base.py's hook site never sees an in-band
+        # drain), via the adapter of its OWN source: only that profile's instance holds its reaction state.
         from gateway.run_turn_followup_ack import _followup_cancel_outcome, _run_followup_processing_hook
         _hook_adapter = self._intake_adapter_for(next_source) if pending_event is not None else None
         await _run_followup_processing_hook(_hook_adapter, pending_event, "on_processing_start")
@@ -1897,65 +1798,19 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         # (the helper's own ``except Exception`` does not catch cancellation).
         try:
             await self._refresh_agent_cache_message_count(session_key, session_id)
-
-            # HERMES_FEISHU_CARD_QUEUED_FOLLOWUP_PATCH_BEGIN
-            try:
-                from hermes_feishu_card.hook_runtime import interrupted_turn_locals as _hfc_interrupted_locals
-                from hermes_feishu_card.hook_runtime import emit_from_hermes_locals_async as _hfc_emit_async
-                if pending_event is not None:
-                    _hfc_turn_ctx = locals().get("turn_ctx")
-                    _hfc_followup_message_id = str(getattr(pending_event, "message_id", "") or "")
-                    _hfc_original_message_id = str(locals().get("event_message_id") or getattr(_hfc_turn_ctx, "event_message_id", None) or "")
-                    _hfc_was_interrupted = bool(locals().get("was_interrupted") or (result.get("interrupted") if isinstance(result, dict) else False))
-                    if _hfc_was_interrupted and (_hfc_original_message_id or getattr(source, "_hfc_internal_turn_id", None)):
-                        await _hfc_emit_async(_hfc_interrupted_locals(source, _hfc_original_message_id, result), event_name="message.failed")
-                    if _hfc_followup_message_id or getattr(pending_event, "internal", False) is True:
-                        from hermes_feishu_card.hook_runtime import queued_followup_source as _hfc_queued_source
-                        next_source = _hfc_queued_source(next_source, pending_event)
-                        await _hfc_emit_async({"source": next_source, "event": pending_event, "message": pending_event, "chat_id": getattr(next_source, "chat_id", None), "message_id": _hfc_followup_message_id, "reply_to_message_id": getattr(pending_event, "reply_to_message_id", "") or _hfc_followup_message_id}, event_name="message.started")
-            except Exception as _hfc_exc:
-                try:
-                    import sys as _hfc_sys
-                    print("[hermes-feishu-card] hook failed: " + _hfc_exc.__class__.__name__ + ": " + str(_hfc_exc), file=_hfc_sys.stderr)
-                except Exception:
-                    pass
-            # HERMES_FEISHU_CARD_QUEUED_FOLLOWUP_PATCH_END
-            followup_result = await self._run_agent(
-                message=next_message, context_prompt=turn_ctx.context_prompt, history=updated_history,
-                source=next_source, session_id=session_id, session_key=next_session_key,
-                run_generation=run_generation, _interrupt_depth=_interrupt_depth + 1,
-                event_message_id=next_message_id, inbound_message_id=next_inbound_id,
-                channel_prompt=next_channel_prompt, message_type=next_message_type,
-                persist_user_message=next_persist_message,
-                persist_user_display_kind=next_display_kind,
-                reply_expected=next_reply_expected,
-                persist_user_display_metadata={
-                    **display_metadata_for_event(pending_event),
-                    **reply_expected_metadata(next_reply_expected), **diagnostic_metadata(pending_event)} or None,
-            )
-            # HERMES_FEISHU_CARD_QUEUED_FINAL_PATCH_BEGIN
-            try:
-                from hermes_feishu_card.hook_runtime import emit_from_hermes_locals_async as _hfc_emit_async
-                if pending_event is not None and isinstance(followup_result, dict) and not followup_result.get("_hfc_queued_final_delivered") and not followup_result.get("_hfc_queued_final_attempted"):
-                    followup_result = {**followup_result, "_hfc_queued_final_attempted": True}
-                    _hfc_final_answer = followup_result.get("final_response") or followup_result.get("error") or ""
-                    _hfc_final_metrics = {"duration": followup_result.get("_hfc_turn_seconds"), "model": followup_result.get("model", ""), "tokens": {"input_tokens": followup_result.get("input_tokens", 0), "output_tokens": followup_result.get("output_tokens", 0)}, "context": {"used_tokens": followup_result.get("last_prompt_tokens", 0), "max_tokens": followup_result.get("context_length", 0)}}
-                    _hfc_final_locals = {"source": next_source, "message_id": getattr(pending_event, "message_id", None) or next_message_id, "answer": _hfc_final_answer, "error": followup_result.get("error") or "任务已中断", "agent_result": followup_result, **_hfc_final_metrics}
-                    # A queued follow-up ends with the completed envelope even when it failed. Only that
-                    # branch reads duration/model/tokens/context, and the failure still reaches the card
-                    # because the turn result travels as agent_result (the sidecar derives turn_outcome
-                    # from it). Emitting message.failed here produced a context-free card - no tool count,
-                    # no duration, no model - so it said nothing about where the run stopped.
-                    _hfc_final_event_name = "message.completed"
-                    if await _hfc_emit_async(_hfc_final_locals, event_name=_hfc_final_event_name):
-                        followup_result = {**followup_result, "_hfc_queued_final_delivered": True}
-            except Exception as _hfc_exc:
-                try:
-                    import sys as _hfc_sys
-                    print("[hermes-feishu-card] hook failed: " + _hfc_exc.__class__.__name__ + ": " + str(_hfc_exc), file=_hfc_sys.stderr)
-                except Exception:
-                    pass
-            # HERMES_FEISHU_CARD_QUEUED_FINAL_PATCH_END
+            # The follow-up is its own sender's turn: approvals it raises name that sender, not the opener.
+            with scoped_turn_actor(pending_event, self._session_state(session_key).turn) if pending_event is not None else nullcontext():
+                followup_result = await self._run_agent(
+                    message=next_message, context_prompt=turn_ctx.context_prompt, history=updated_history,
+                    source=next_source, session_id=session_id, session_key=next_session_key,
+                    run_generation=run_generation, _interrupt_depth=_interrupt_depth + 1,
+                    event_message_id=next_message_id, inbound_message_id=next_inbound_id,
+                    channel_prompt=next_channel_prompt, message_type=next_message_type,
+                    persist_user_message=next_persist_message, persist_user_display_kind=next_display_kind,
+                    reply_expected=next_reply_expected, persist_user_display_metadata={
+                        **display_metadata_for_event(pending_event),
+                        **reply_expected_metadata(next_reply_expected), **diagnostic_metadata(pending_event)} or None,
+                )
         except asyncio.CancelledError:
             await _run_followup_processing_hook(
                 _hook_adapter, pending_event, "on_processing_complete", _followup_cancel_outcome(_hook_adapter))
@@ -2224,18 +2079,6 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 session_key, agent_holder[0], _executor_task_holder[0]
             ):
                 break
-            # HERMES_FEISHU_CARD_TASK_HEARTBEAT_PATCH_BEGIN
-            try:
-                from hermes_feishu_card.hook_runtime import suppress_task_heartbeat_async as _hfc_suppress_heartbeat
-                if await _hfc_suppress_heartbeat(source):
-                    continue
-            except Exception as _hfc_exc:
-                try:
-                    import sys as _hfc_sys
-                    print("[hermes-feishu-card] hook failed: " + _hfc_exc.__class__.__name__ + ": " + str(_hfc_exc), file=_hfc_sys.stderr)
-                except Exception:
-                    pass
-            # HERMES_FEISHU_CARD_TASK_HEARTBEAT_PATCH_END
             _elapsed_mins = int((time.time() - _notify_start) // 60)
             # Terse heartbeat by default; the iteration counter is gated on busy_ack_detail.
             _status_detail = ""
@@ -2281,17 +2124,6 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                         _heartbeat_msg_id = str(_notify_res.message_id)
                         if turn_ctx._cleanup_progress:
                             turn_ctx._cleanup_msg_ids.append(_heartbeat_msg_id)
-                    # HERMES_FEISHU_CARD_LONG_RUNNING_RECALL_PATCH_BEGIN
-                    try:
-                        from hermes_feishu_card.hook_runtime import recall_transient_thread_notice_async as _hfc_recall_notice
-                        await _hfc_recall_notice(source, _heartbeat_text, _notify_res)
-                    except Exception as _hfc_exc:
-                        try:
-                            import sys as _hfc_sys
-                            print("[hermes-feishu-card] hook failed: " + _hfc_exc.__class__.__name__ + ": " + str(_hfc_exc), file=_hfc_sys.stderr)
-                        except Exception:
-                            pass
-                    # HERMES_FEISHU_CARD_LONG_RUNNING_RECALL_PATCH_END
             except Exception as _ne:
                 logger.debug("Long-running notification error: %s", _ne)
 
@@ -2372,7 +2204,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         # Periodic "still working" notifications so the user knows the agent hasn't died.
         _executor_task_holder: list = [None]  # bound once the executor future exists (see below)
         _notify_task = (
-            None if (scheduled_heartbeat or turn_ctx.mute_notification_reply)
+            None if (scheduled_heartbeat or turn_ctx.mute_notification_reply or not automatic_notices_allowed(source))
             else spawn(self._run_agent_notify_long_running(disp, turn_ctx, _executor_task_holder))
         )
 
