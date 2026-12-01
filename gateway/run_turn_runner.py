@@ -1522,6 +1522,15 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             # what the in-process one-shot took straight from `run_conversation`.
             **{key: result.get(key) for key in _LEDGER_PASSTHROUGH_KEYS if key in result},
         }
+        # PATCH-007: cache fields + rolling per-call history for the Feishu card's cache-rate footer.
+        # v0.23.4 upstream already projects input_tokens/output_tokens (prompt/completion semantics),
+        # so only the fields it does not provide are added here.
+        usage["cache_read_tokens"] = getattr(agent, "session_cache_read_tokens", 0)
+        usage["cache_write_tokens"] = getattr(agent, "session_cache_write_tokens", 0)
+        usage["prompt_tokens"] = getattr(agent, "session_prompt_tokens", 0)
+        usage["cache_history"] = [
+            [int(prompt), int(cache)] for prompt, cache in (getattr(agent, "_api_cache_history", None) or ())
+        ]
         compacted_in_place, effective_session_id, history_offset = self._sync_session_after_run(agent_history)
         # failure_reason must survive the empty-response path too (TUI billing, transient-failure
         # persistence). compression_deferred (soft lock-contention defer) is distinct from

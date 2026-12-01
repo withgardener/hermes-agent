@@ -2036,6 +2036,8 @@ _USAGE_STATE: dict[str, Any] = {
     # Status-bar latency/velocity history (last 10 calls), shared by loop + codex_runtime.
     "_api_latency_history": lambda: deque(maxlen=10),
     "_api_output_history": lambda: deque(maxlen=10),
+    # PATCH-007: rolling per-call cache history for the Feishu card footer.
+    "_api_cache_history": lambda: deque(maxlen=10),
 }
 
 
