@@ -339,6 +339,3 @@ infografico/
 /pm/.lock.json.lock
 
 apps/desktop/.dist-build*
-
-*.hermes_feishu_card.bak
-.hermes_feishu_card_recovery.lock
