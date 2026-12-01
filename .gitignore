@@ -342,3 +342,8 @@ apps/desktop/.dist-build*
 
 *.hermes_feishu_card.bak
 .hermes_feishu_card_recovery.lock
+# Render state the HFC installer writes at the checkout root: the ownership
+# manifest it verifies against and the legacy-observer receipt it records for
+# the bound HERMES_HOME. Both describe one install on one host, not source.
+.hermes_feishu_card_manifest
+.hermes_feishu_card_observer.json
