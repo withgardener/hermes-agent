@@ -1773,6 +1773,18 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             usage["model"] = str(usage["model"] or "Unknown").split("/", 1)[-1] or "Unknown"
             usage["provider"] = ""
         # HERMES_FEISHU_CARD_PROVIDER_SCOPED_USAGE_END
+        # LOCAL PATCH (PATCH-047): the provider-scoped usage block above blanks ``provider``
+        # (and strips the model's family prefix) whenever the turn has no card channel to name.
+        # This dict is spread into the turn result, and ``agent.error_surface`` needs the
+        # failing provider to offer the sign-in / update-key action on the TUI and desktop
+        # paths, so restore what the agent actually ran with where the hook left none. Feishu
+        # is excluded: there the card footer owns that pair.
+        _patch_identity_platform = str(getattr(
+            getattr(ctx.source, "platform", None), "value",
+            getattr(ctx.source, "platform", None))).lower()
+        if _patch_identity_platform != "feishu" and not usage.get("provider"):
+            usage["provider"] = getattr(agent, "provider", None) if agent else None
+            usage["model"] = (getattr(agent, "model", None) if agent else None) or usage.get("model")
         # PATCH-007: cache fields + rolling per-call history for the Feishu card's cache-rate footer.
         # Upstream already projects input_tokens/output_tokens (prompt/completion semantics), so only
         # the fields it does not provide are added here. The card's PROVIDER_USAGE hook block (HFC

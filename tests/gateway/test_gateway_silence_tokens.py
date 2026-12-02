@@ -238,7 +238,12 @@ async def test_queued_terminal_turn_owns_the_silence_verdict(monkeypatch, tmp_pa
     assert followup["persist_user_display_metadata"]["reply_expected"] is True
     assert merged["queued_terminal_display_kind"] == "internal_notification"
     assert merged["queued_terminal_reply_expected"] is True
-    assert merged["queued_terminal_source"] is pending_event.source
+    # LOCAL PATCH (test adaptation): the queued-followup card hook hands the terminal turn a
+    # copy of the pending source carrying its own ``_hfc_*`` turn identity, so object
+    # identity with ``pending_event.source`` is no longer the contract — the ledger identity
+    # must be the source the terminal turn actually ran under.
+    assert merged["queued_terminal_source"] is followup["source"]
+    assert merged["queued_terminal_source"] == pending_event.source
 
     def _result(terminal_kind, terminal_reply_expected=None):
         return {
