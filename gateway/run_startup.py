@@ -43,13 +43,15 @@ _HANDOFF_SHARED_CHAT_TYPES = frozenset({"group", "channel", "forum", "room", "su
 
 
 def recover_left_core_in(home: Path, *, hydrate_secrets: bool = True) -> list[str]:
-    """Install the catalog plugin of every feature that left core (Home Assistant) *home* uses, in
-    *home*'s runtime scope (its config, secrets and allow_lazy_installs); once per process per home.
-    Returns the installed plugin names. Blocking: call it off the event loop."""
+    """Install the catalog plugin of every feature that left core (Home Assistant) *home* uses, and every
+    catalog platform plugin whose credentials *home* has (:mod:`hermes_cli.catalog_platforms`), in *home*'s
+    runtime scope (its config, secrets and allow_lazy_installs); once per process per home and settings
+    fingerprint. Returns the installed plugin names. Blocking: call it off the event loop."""
     from gateway.run import _profile_runtime_scope
-    from hermes_cli.left_core_migration import recover_at_startup
+    from hermes_cli.catalog_platforms import recover_in
+    from hermes_cli.left_core_migration import defer_startup_notice, recover_at_startup
     with _profile_runtime_scope(Path(home), hydrate_secrets=hydrate_secrets):
-        return recover_at_startup(gateway_start=True)
+        return recover_at_startup(gateway_start=True) + recover_in(Path(home), report=defer_startup_notice)
 
 
 def recover_left_core_at_gateway_start() -> bool:
@@ -58,16 +60,18 @@ def recover_left_core_at_gateway_start() -> bool:
     secondary). Every secondary runs :func:`recover_left_core_in` before its plugins are discovered,
     so a platform plugin it gets starts its adapter in the same gateway start. True when a plugin
     that ships a gateway platform was installed: platform config loaded before it lacks the platform."""
-    from hermes_cli.left_core_migration import LEFT_CORE
+    from hermes_cli.left_core_migration import LEFT_CORE, gateway_start_lock_budget
     from hermes_constants import get_default_hermes_root, get_hermes_home
     # The launch home too runs in its own scope: a multiplexing config load already armed fail-closed
     # secret reads, so an unscoped install read of its own .env raised. Its sources were hydrated at boot.
     launch = Path(get_hermes_home())
-    installed = recover_left_core_in(launch, hydrate_secrets=False)
-    root = Path(get_default_hermes_root())
-    if root.resolve() != launch.resolve():
-        installed += recover_left_core_in(root)
-    return any(feature.platform and feature.plugin in installed for feature in LEFT_CORE)
+    with gateway_start_lock_budget():  # another installer holds the start back at most this long, in all
+        installed = recover_left_core_in(launch, hydrate_secrets=False)
+        root = Path(get_default_hermes_root())
+        if root.resolve() != launch.resolve():
+            installed += recover_left_core_in(root)
+    moved = {feature.plugin for feature in LEFT_CORE if not feature.platform}
+    return any(name not in moved for name in installed)  # every catalog platform install ships one
 
 
 
@@ -500,24 +504,6 @@ class GatewayStartupMixin:
                 content = row.get("marker", RECOVERED_MARKER) + content
             metadata = {"thread_id": row["thread_id"]} if row.get("thread_id") else None
             try:
-                # HERMES_FEISHU_CARD_NATIVE_REDELIVERY_PATCH_BEGIN
-                try:
-                    from hermes_feishu_card.hook_runtime import prepare_native_handoff_recovery as _hfc_prepare_native_handoff_recovery
-                    await _hfc_prepare_native_handoff_recovery(
-                        adapter=adapter,
-                        obligation_id=row.get("obligation_id"),
-                        chat_id=row.get("chat_id"),
-                        content=content,
-                        original_content=row.get("content"),
-                        thread_id=row.get("thread_id") or "",
-                    )
-                except Exception as _hfc_exc:
-                    try:
-                        import sys as _hfc_sys
-                        print("[hermes-feishu-card] hook failed: " + _hfc_exc.__class__.__name__ + ": " + str(_hfc_exc), file=_hfc_sys.stderr)
-                    except Exception:
-                        pass
-                # HERMES_FEISHU_CARD_NATIVE_REDELIVERY_PATCH_END
                 result = await adapter.send(chat_id=row["chat_id"], content=content, metadata=metadata)
             except Exception as send_err:
                 logger.warning("obligation %s: redelivery send raised: %s", row["obligation_id"], send_err)
@@ -694,7 +680,8 @@ class GatewayStartupMixin:
         return scheduled
 
     def _startup_should_abort(self) -> bool:
-        return self._restart_requested or self._draining or self._shutdown_event.is_set()
+        from gateway.run_common import startup_should_abort
+        return startup_should_abort(self)
 
     async def _startup_teardown_adapter(self, adapter, platform) -> None:
         """Cancel an adapter's background tasks (best-effort) then disconnect it."""
@@ -714,16 +701,8 @@ class GatewayStartupMixin:
             return False
         if adapter is not None and platform is not None:
             await self._startup_teardown_adapter(adapter, platform)
-        stop_task = self._stop_task
-        current_task = asyncio.current_task()
-        if stop_task is not None and stop_task is not current_task:
-            await stop_task
-        elif not self._shutdown_event.is_set():
-            await self.stop(
-                restart=self._restart_requested, detached_restart=self._restart_detached,
-                service_restart=self._restart_via_service,
-            )
-        return True
+        from gateway.run_common import abort_startup_if_shutdown_requested
+        return await abort_startup_if_shutdown_requested(self, check=False)
 
     def _start_loop_liveness_guards(self, loop: asyncio.AbstractEventLoop) -> None:
         from gateway.run_startup_liveness import start_loop_liveness_guards
@@ -1249,9 +1228,7 @@ class GatewayStartupMixin:
     async def _start_prefilter_platforms(self) -> tuple[bool, int, list, list]:
         """Create + wire an adapter per enabled platform (no connects). Returns
         (aborted, enabled_platform_count, multiplex_skipped_platforms, pending_connects)."""
-        from gateway.run import _platform_has_bot_credential
         enabled_platform_count = 0
-        _multiplex_on = self._multiplex_on()
         _multiplex_skipped_platforms: list[Platform] = []
         _pending_connects = []  # (platform, platform_config, adapter); connected concurrently later
         for platform, platform_config in self.config.platforms.items():
@@ -1260,12 +1237,10 @@ class GatewayStartupMixin:
             if not platform_config.enabled:
                 continue
             # Multiplex: a platform enabled in the shared config.yaml may hold its token only in a
-            # secondary profile's .env; an empty primary would queue a reconnect loop that never heals.
-            # Starting that primary adapter with an empty token fails immediately and queues an infinite
-            # reconnect loop that can never heal (#64674). Secondary profiles still start their own adapters
-            # under _profile_runtime_scope with the real token -- skip the empty primary instead of failing
-            # loudly.
-            if _multiplex_on and not _platform_has_bot_credential(platform, platform_config):
+            # secondary profile's .env; an empty primary would queue a reconnect loop that never heals
+            # (#64674). Secondary profiles still start their own adapters under _profile_runtime_scope
+            # with the real token -- skip the empty primary instead of failing loudly.
+            if not self._primary_platform_wanted(platform, platform_config):
                 logger.info(
                     "Skipping %s on default profile: no bot credential in this "
                     "profile's secrets. Secondary multiplexed profiles that "
@@ -1274,27 +1249,10 @@ class GatewayStartupMixin:
                 _multiplex_skipped_platforms.append(platform)
                 continue
             enabled_platform_count += 1
-            adapter = await self._create_adapter_off_loop_deps(platform, platform_config)
-            if not adapter:
-                # Distinguish between missing builtin deps and missing plugin
-                if platform.value in {m.value for m in Platform.__members__.values()}:
-                    logger.warning("No adapter available for %s", platform.value)
-                else:
-                    logger.warning(
-                        "No adapter for '%s' -- is the plugin installed? "
-                        "(platform is enabled in config.yaml but no plugin registered it)", platform.value,
-                    )
-                # Only a platform that can heal on its own is queued for the reconnect watcher; either way
-                # flag it so the unserved enabled platform is visible.
-                heals = self._adapter_may_heal(platform, platform_config)
-                self._mark_adapter_unavailable(platform.value, platform, retrying=heals, needs_attention=True)
-                if heals:
-                    self._failed_platforms[platform] = self._startup_retry_entry(platform, None, platform_config)
-                continue
-            # Under multiplexing the default profile needs the same whole-handler runtime scope as a
-            # secondary (authorization and prompt rendering run before the agent-turn scope).
-            self._wire_adapter_handlers(adapter)
-            _pending_connects.append((platform, platform_config, adapter))
+            build_print = await asyncio.to_thread(self._primary_build_print, platform, platform_config)
+            adapter = await self._prepare_primary_adapter(platform, platform_config, build_print)
+            if adapter:
+                _pending_connects.append((platform, platform_config, adapter))
         return False, enabled_platform_count, _multiplex_skipped_platforms, _pending_connects
 
     async def _start_connect_pending(self, _pending_connects: list) -> Optional[list]:
@@ -1595,17 +1553,6 @@ class GatewayStartupMixin:
         # control sleep here once froze every platform).
         # Restart notification, home-channel startup notice, and obligation redelivery all call
         # adapter.send(). Bound them the same way _finish_startup_restore bounds resume turns. See #91969.
-        # HERMES_FEISHU_CARD_COMMAND_CARD_STARTUP_PATCH_BEGIN
-        try:
-            from hermes_feishu_card.hook_runtime import install_feishu_command_card_adapter_methods as _hfc_install_command_cards
-            _hfc_install_command_cards(self)
-        except Exception as _hfc_exc:
-            try:
-                import sys as _hfc_sys
-                print("[hermes-feishu-card] hook failed: " + _hfc_exc.__class__.__name__ + ": " + str(_hfc_exc), file=_hfc_sys.stderr)
-            except Exception:
-                pass
-        # HERMES_FEISHU_CARD_COMMAND_CARD_STARTUP_PATCH_END
         await self._await_startup_boot_sends(
             planned_restart_notification_pending=_planned_restart_notification_pending(),
         )
@@ -1727,6 +1674,7 @@ class GatewayStartupMixin:
 
     async def _start_impl(self) -> bool:
         logger.info("Starting Hermes Gateway...")
+        await self._note_boot_platform_signature()  # before boot builds adapters from the config it read
         self._start_install_faulthandler()
         await self._start_log_startup_environment()
         if await self._abort_startup_if_shutdown_requested():

@@ -3865,20 +3865,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
     async def _dispatch_active_session_command(self, event: MessageEvent, session_key: str, cmd: str) -> None:
         """/stop, /new, /reset on a busy session: cancel only on the runner's verdict (#136759)."""
         from gateway.platforms.base_session_command import dispatch_active_session_command
-        # HERMES_FEISHU_CARD_BASE_STOP_CANCEL_PATCH_BEGIN
-        _hfc_stop_owner = None
-        try:
-            from hermes_feishu_card.hook_runtime import capture_stop_cancellation as _hfc_capture_stop
-            _hfc_stop_owner = _hfc_capture_stop(self, event, session_key, cmd)
-        except Exception:
-            pass
         await dispatch_active_session_command(self, event, session_key, cmd)
-        try:
-            from hermes_feishu_card.hook_runtime import schedule_cancelled_stop_turn as _hfc_schedule_stop
-            _hfc_schedule_stop(self, _hfc_stop_owner)
-        except Exception:
-            pass
-        # HERMES_FEISHU_CARD_BASE_STOP_CANCEL_PATCH_END
 
     async def handle_message(self, event: MessageEvent) -> None:
         """Process an incoming message; returns quickly by spawning a background
@@ -4172,32 +4159,10 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         Returns the result with the adapter that sent it: that adapter owns ``result.message_id``
         (an ephemeral delete must go to the same transport)."""
         async def _send(delivery_adapter: "BasePlatformAdapter", obligation_id: Optional[str]) -> SendResult:
-            # HERMES_FEISHU_CARD_EXACT_BASE_CAPTURE_PATCH_BEGIN
-            nonlocal text_content, reply_to, metadata
-            # HERMES_FEISHU_CARD_EXACT_BASE_CAPTURE_PATCH_END
             logger.info("[%s] Sending response (%d chars) to %s", delivery_adapter.name,
                         len(text_content), event.source.chat_id)
             if obligation_id is not None:
                 await self._release_turn_marker(event)  # the ledger now owns the crash recovery
-            # HERMES_FEISHU_CARD_EXACT_BASE_FINAL_DELIVERY_PATCH_BEGIN
-            try:
-                from hermes_feishu_card.hook_runtime import prepare_decomposed_base_final_delivery as _hfc_prepare_exact_base_final_delivery
-                delivery_adapter, text_content, reply_to, metadata = await _hfc_prepare_exact_base_final_delivery({
-                    **locals(),
-                    "source": event.source,
-                    "delivery_adapter": delivery_adapter,
-                    "content": text_content,
-                    "obligation_id": obligation_id,
-                    "reply_to": reply_to,
-                    "metadata": metadata,
-                })
-            except Exception as _hfc_exc:
-                try:
-                    import sys as _hfc_sys
-                    print("[hermes-feishu-card] hook failed: " + _hfc_exc.__class__.__name__ + ": " + str(_hfc_exc), file=_hfc_sys.stderr)
-                except Exception:
-                    pass
-            # HERMES_FEISHU_CARD_EXACT_BASE_FINAL_DELIVERY_PATCH_END
             result = await delivery_adapter._send_with_retry(
                 chat_id=event.source.chat_id, content=text_content, reply_to=reply_to, metadata=metadata)
             stop_reply_clock(delivery_adapter, event.source.chat_id, result)
@@ -4333,24 +4298,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                                "no attachment; delivering recovered original to %s", self.name,
                                len(pre_extract), event.source.chat_id)
                 text_content = _recovered
-        _hfc_extracted = footer_onto_photo_caption(self, _ExtractedResponse(text_content=text_content, images=images, media_files=media_files,
+        return footer_onto_photo_caption(self, _ExtractedResponse(text_content=text_content, images=images, media_files=media_files,
             local_files=local_files, force_document_attachments=force_document, pre_extract=pre_extract), _IMAGE_EXTS)  # #74547
-        # HERMES_FEISHU_CARD_ADMISSION_EXTRACT_BEGIN
-        try:
-            from hermes_feishu_card.hook_runtime import capture_admission_base_extraction
-            capture_admission_base_extraction({
-                **locals(),
-                "text_content": _hfc_extracted.text_content,
-                "images": _hfc_extracted.images,
-                "media_files": _hfc_extracted.media_files,
-                "local_files": _hfc_extracted.local_files,
-                "force_document_attachments": _hfc_extracted.force_document_attachments,
-                "pre_extract": _hfc_extracted.pre_extract,
-            })
-        except Exception:
-            pass
-        # HERMES_FEISHU_CARD_ADMISSION_EXTRACT_END
-        return _hfc_extracted
 
     async def _fire_post_delivery_callback(self, session_key: str, generation: int | None) -> None:
         """Run the turn's post-delivery slot; ``generation`` is read as its handler returns (#100061)."""
@@ -4453,24 +4402,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 if text_content or extracted.images or extracted.media_files or extracted.local_files \
                         or _tts_paths or _tts_caption_delivered:
                     self.pause_typing_for_chat(event.source.chat_id)
-                # HERMES_FEISHU_CARD_EXACT_BASE_NO_TEXT_PATCH_BEGIN
-                try:
-                    from hermes_feishu_card.hook_runtime import capture_decomposed_base_context as _hfc_capture_base
-                    images, local_files = extracted.images, extracted.local_files
-                    _hfc_capture_base(locals())
-                    from hermes_feishu_card.hook_runtime import finalize_exact_base_no_text as _hfc_finalize_exact_base_no_text
-                    if not text_content or _tts_caption_delivered:
-                        await _hfc_finalize_exact_base_no_text({
-                            **locals(),
-                            "source": event.source,
-                        })
-                except Exception as _hfc_exc:
-                    try:
-                        import sys as _hfc_sys
-                        print("[hermes-feishu-card] hook failed: " + _hfc_exc.__class__.__name__ + ": " + str(_hfc_exc), file=_hfc_sys.stderr)
-                    except Exception:
-                        pass
-                # HERMES_FEISHU_CARD_EXACT_BASE_NO_TEXT_PATCH_END
                 if text_content and not _tts_caption_delivered:
                     await self._send_final_text(
                         event, session_key, text_content, _final_thread_metadata,
